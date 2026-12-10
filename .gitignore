@@ -1,0 +1,17 @@
+# Game files and build output: never commit these, they contain the game itself
+*.app/
+*.zip
+*.pck
+*.tpz
+*.exe
+*.x86_64
+*.7z
+*.rar
+*.tar.gz
+
+# Python
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store

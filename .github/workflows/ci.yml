@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos-system-python:
+    name: macOS (system Python)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Python version
+        run: /usr/bin/python3 --version
+      - name: Compile
+        run: /usr/bin/python3 -m py_compile buckshot2mac.py
+      - name: CLI help
+        run: /usr/bin/python3 buckshot2mac.py --help
+      - name: Launcher syntax
+        run: bash -n Convert.command
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+  latest-python:
+    name: ${{ matrix.os }} (latest Python)
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - name: Compile
+        run: python -m py_compile buckshot2mac.py
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
