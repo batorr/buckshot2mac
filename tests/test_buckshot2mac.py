@@ -3,6 +3,9 @@
 import contextlib
 import hashlib
 import io
+import os
+import plistlib
+import shutil
 import struct
 import sys
 import tempfile
@@ -200,6 +203,154 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(b.sanitize_name("Buckshot Roulette"), "Buckshot Roulette")
         self.assertEqual(b.sanitize_name("Weird: Game/Name!"), "Weird GameName")
         self.assertEqual(b.sanitize_name("!!!"), "Game")
+
+
+def read_ds_store(data: bytes):
+    """Minimal .DS_Store reader: (allocated block addresses, free lists, DSDB header, records)."""
+    assert data[:8] == b"\0\0\0\1Bud1"
+    roff, _rsize, roff2 = struct.unpack_from(">III", data, 8)
+    assert roff == roff2
+    pos = roff + 4
+    count, _ = struct.unpack_from(">II", data, pos)
+    pos += 8
+    offsets = list(struct.unpack_from(f">{count}I", data, pos))
+    pos += 4 * ((count + 255) // 256 * 256)
+    toc = {}
+    for _ in range(struct.unpack_from(">I", data, pos)[0]):
+        n = data[pos + 4]
+        name = data[pos + 5:pos + 5 + n]
+        toc[name] = struct.unpack_from(">I", data, pos + 5 + n)[0]
+        pos += 5 + n
+    pos += 4
+    free = []
+    for _ in range(32):
+        c = struct.unpack_from(">I", data, pos)[0]
+        free.append(list(struct.unpack_from(f">{c}I", data, pos + 4)))
+        pos += 4 + 4 * c
+
+    def at(addr):
+        return (addr & ~31) + 4
+
+    header = struct.unpack_from(">IIIII", data, at(offsets[toc[b"DSDB"]]))
+    pos = at(offsets[header[0]])
+    leaf_flag, n = struct.unpack_from(">II", data, pos)
+    assert leaf_flag == 0
+    pos += 8
+    recs = []
+    for _ in range(n):
+        ln = struct.unpack_from(">I", data, pos)[0]
+        name = data[pos + 4:pos + 4 + 2 * ln].decode("utf-16-be")
+        pos += 4 + 2 * ln
+        code, kind = data[pos:pos + 4], data[pos + 4:pos + 8]
+        pos += 8
+        if kind == b"blob":
+            ln = struct.unpack_from(">I", data, pos)[0]
+            val, pos = data[pos + 4:pos + 4 + ln], pos + 4 + ln
+        elif kind == b"long":
+            val, pos = struct.unpack_from(">I", data, pos)[0], pos + 4
+        elif kind == b"type":
+            val, pos = data[pos:pos + 4], pos + 4
+        else:
+            val, pos = data[pos] == 1, pos + 1
+        recs.append((name, code, kind, val))
+    return offsets, free, header, recs
+
+
+class DiskImageTests(unittest.TestCase):
+    def test_ds_store_roundtrip(self):
+        records = [
+            ("Zeta.app", b"Iloc", b"blob", struct.pack(">IIII", 1, 2, 0xFFFFFFFF, 0xFFFF0000)),
+            (".", b"vstl", b"type", b"icnv"),
+            ("applications", b"Iloc", b"blob", b"x" * 16),
+            (".", b"bwsp", b"blob", b"plist"),
+            (".", b"vSrn", b"long", 1),
+            ("Ölü", b"BKGD", b"bool", True),
+        ]
+        data = b.build_ds_store(records)
+        offsets, free, header, recs = read_ds_store(data)
+        self.assertEqual(header[1:], (0, len(records), 1, 4096))  # levels, records, nodes, page size
+        self.assertEqual([(r[0], r[1]) for r in recs],
+                         [(".", b"bwsp"), (".", b"vSrn"), (".", b"vstl"), ("applications", b"Iloc"),
+                          ("Zeta.app", b"Iloc"), ("Ölü", b"BKGD")])
+        self.assertEqual(set(recs), set(records))
+        # The used blocks (plus the 32-byte file header) and the free blocks tile the address space.
+        spans = sorted([(0, 32)] + [(a & ~31, 1 << (a & 31)) for a in offsets] +
+                       [(a, 1 << w) for w, fl in enumerate(free) for a in fl])
+        pos = 0
+        for start, size in spans:
+            self.assertEqual(start, pos)
+            self.assertEqual(start % size, 0)  # buddy blocks are aligned to their size
+            pos += size
+        self.assertEqual(pos, 1 << 31)
+        self.assertGreaterEqual(len(data), max(s + n for s, n in spans[:4]) + 4)
+
+    def test_alias_record(self):
+        rec = b.alias_record("Buckshot Roulette", 1_700_000_000, "/Volumes/dmg.abc",
+                             ".background/background.tiff", file_id=25, parent_id=20,
+                             folder_ids=[20], created=1_700_000_100)
+        size, version = struct.unpack_from(">Hh", rec, 4)
+        self.assertEqual((size, version), (len(rec), 2))
+        self.assertEqual(rec[10], len("Buckshot Roulette"))
+        self.assertEqual(rec[11:11 + rec[10]], b"Buckshot Roulette")
+        self.assertEqual(struct.unpack_from(">I", rec, 38)[0], 1_700_000_000 + b.HFS_EPOCH_OFFSET)
+        self.assertEqual(rec[42:44], b"H+")
+        self.assertEqual(struct.unpack_from(">I", rec, 46)[0], 20)
+        self.assertEqual(rec[51:51 + rec[50]], b"background.tiff")
+        self.assertEqual(struct.unpack_from(">I", rec, 114)[0], 25)
+        tags, pos = {}, 150
+        while True:
+            t, ln = struct.unpack_from(">hH", rec, pos)
+            if t == -1:
+                break
+            tags[t] = rec[pos + 4:pos + 4 + ln]
+            pos += 4 + ln + (ln & 1)
+        self.assertEqual(pos + 4, len(rec))
+        self.assertEqual(tags[0], b".background")
+        self.assertEqual(tags[1], struct.pack(">I", 20))
+        self.assertEqual(tags[2], b"Buckshot Roulette:.background:background.tiff")
+        self.assertEqual(tags[14][2:].decode("utf-16-be"), "background.tiff")
+        self.assertEqual(tags[18], b"/.background/background.tiff")
+        self.assertEqual(tags[19], b"/Volumes/dmg.abc")
+
+    def test_dmg_layout(self):
+        _, _, _, recs = read_ds_store(b.dmg_ds_store("Buckshot Roulette.app", b"alias"))
+        by_key = {(r[0], r[1]): r[3] for r in recs}
+        x, y = struct.unpack_from(">II", by_key[("Buckshot Roulette.app", b"Iloc")])
+        self.assertEqual((x, y), (b.DMG_APP_X, b.DMG_ICON_Y))
+        x, y = struct.unpack_from(">II", by_key[("Applications", b"Iloc")])
+        self.assertEqual((x, y), (b.DMG_APPS_X, b.DMG_ICON_Y))
+        icvp = plistlib.loads(by_key[(".", b"icvp")])
+        self.assertEqual((icvp["backgroundType"], icvp["backgroundImageAlias"]), (2, b"alias"))
+        self.assertEqual(icvp["iconSize"], float(b.DMG_ICON_SIZE))
+        bwsp = plistlib.loads(by_key[(".", b"bwsp")])
+        self.assertFalse(bwsp["ShowToolbar"] or bwsp["ShowSidebar"])
+        plain = plistlib.loads({(r[0], r[1]): r[3] for r in read_ds_store(
+            b.dmg_ds_store("Game.app", None))[3]}[(".", b"icvp")])
+        self.assertEqual(plain["backgroundType"], 0)
+        self.assertNotIn("backgroundImageAlias", plain)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("hdiutil"), "needs macOS")
+    def test_make_dmg(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            app = d / "Tiny Game.app"
+            (app / "Contents" / "MacOS").mkdir(parents=True)
+            (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({"CFBundleName": "Tiny Game"}))
+            work = d / "work"
+            work.mkdir()
+            dest = d / "Tiny Game.dmg"
+            with contextlib.redirect_stderr(io.StringIO()):
+                b.make_dmg(app, dest, "Tiny Game", None, work)
+            self.assertTrue(b.is_our_dmg(dest))
+            self.assertEqual(b.image_mounts(dest), [])
+            mount = b.attach_image(dest, "-nobrowse", "-mountrandom", str(d))
+            try:
+                self.assertTrue((mount / "Tiny Game.app" / "Contents" / "Info.plist").exists())
+                self.assertEqual(os.readlink(mount / "Applications"), "/Applications")
+                recs = read_ds_store((mount / ".DS_Store").read_bytes())[3]
+                self.assertIn(("Tiny Game.app", b"Iloc"), {(r[0], r[1]) for r in recs})
+            finally:
+                self.assertTrue(b.detach_image(mount))
 
 
 if __name__ == "__main__":

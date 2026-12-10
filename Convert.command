@@ -1,5 +1,6 @@
 #!/bin/bash
-# Double-click to run: asks for the game file and builds the macOS app.
+# Double-click to run: asks for the game file, builds the macOS app and opens the
+# classic installer window, where the game is dragged into the Applications folder.
 cd "$(dirname "$0")" || exit 1
 echo "=== Buckshot Roulette (Godot) → macOS converter ==="
 echo
@@ -27,7 +28,7 @@ read -r -p "Choice (1/2, Enter = 1): " q
 extra=(--hd)
 [ "$q" = "2" ] && extra=()
 
-python3 ./buckshot2mac.py "$f" "${extra[@]}" --open
+python3 ./buckshot2mac.py "$f" "${extra[@]}" --dmg --open
 status=$?
 echo
 read -r -p "Press Enter to close..." _

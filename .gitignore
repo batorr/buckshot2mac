@@ -1,5 +1,6 @@
 # Game files and build output: never commit these, they contain the game itself
 *.app/
+*.dmg
 *.zip
 *.pck
 *.tpz

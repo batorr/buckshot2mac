@@ -14,7 +14,7 @@ There is no Wine, CrossOver or emulation: the game runs on the official macOS bu
 
 > [!IMPORTANT]
 > This repository contains **no game files** and never downloads any. It only converts a copy you
-> already own. Don't share the `.app` you build, because it contains the whole game.
+> already own. Don't share the `.app` or `.dmg` you build, because it contains the whole game.
 > Get Buckshot Roulette on [itch.io](https://mikeklubnika.itch.io/buckshot-roulette) or
 > [Steam](https://store.steampowered.com/app/2835570/).
 
@@ -52,8 +52,11 @@ cd buckshot2mac
 2. Double-click `Convert.command`.
 3. Drag the downloaded zip into the Terminal window, press Enter, then pick an image quality
    (HD or original retro).
+4. The classic Mac installer window opens: drag **Buckshot Roulette** onto the **Applications**
+   folder, then start the game from there. Eject the installer disk when you're done.
 
-The finished `Buckshot Roulette.app` is placed next to the zip and starts automatically.
+The installer is a disk image (`Buckshot Roulette.dmg`) placed next to the zip. You can delete it
+after installing, or keep it to install the game again later.
 
 > If macOS won't open the `.command` file, right-click it and choose **Open**, or run it from
 > Terminal: `bash Convert.command`
@@ -64,20 +67,24 @@ The finished `Buckshot Roulette.app` is placed next to the zip and starts automa
 python3 buckshot2mac.py ~/Downloads/buckshot-roulette-windows.zip --hd --open
 ```
 
+This puts `Buckshot Roulette.app` next to the zip and starts it. To get the installer window
+instead, add `--dmg`.
+
 Useful options:
 
 | Option | What it does |
 |---|---|
 | `--hd` | sharp image at the display's native (Retina) resolution, instead of the game's 960×540 internal resolution |
 | `--fill` / `--no-fill` | fill the display without black bars, or keep the original aspect ratio (fill is on by default for Buckshot Roulette) |
-| `-o ~/Applications` | where to put the `.app` |
-| `--open` | launch the app when it's done |
+| `-o ~/Applications` | where to put the `.app` (or `.dmg`) |
+| `--dmg` | make an installer disk image (`.dmg`) that opens as the classic drag-to-Applications window, instead of a bare `.app` |
+| `--open` | launch the app when it's done (with `--dmg`: open the installer window) |
 | `--name "My Game"` | app name (default: the game's own name) |
 | `--plain-icon` | use the Windows icon as is, instead of the macOS-style version |
 | `--templates PATH` | use local Godot templates (`.tpz`, `macos.zip` or a folder) instead of downloading |
 | `--godot-version 4.2.1` | override the detected Godot version |
 | `--debug-template` | use the debug engine: more error output in the console |
-| `--overwrite` | replace an existing `.app` with the same name |
+| `--overwrite` | replace an existing `.app` (or `.dmg`) with the same name that this tool didn't make |
 | `--force` | continue despite warnings (e.g. native extensions) |
 | `--keep-temp` | keep temporary files, for debugging |
 | `--clear-cache` | delete downloaded templates |
@@ -129,6 +136,11 @@ data stays unchanged.
    taken from the game's `.exe`. For Buckshot Roulette it is restyled for macOS using the drawing
    APIs built into macOS (AppKit via `osascript`), so nothing needs to be installed.
 6. Signs it ad hoc (`codesign -s -`) and does a test run of the engine (`--version`).
+7. With `--dmg`, it wraps the app in a compressed disk image with a link to the Applications
+   folder. The window layout (background with an arrow, icon positions, no toolbar) is written
+   straight into the image's `.DS_Store` file, so Finder isn't scripted and no permission prompt
+   appears. The background follows the Mac's light or dark appearance at build time, so Finder's
+   icon labels stay readable.
 
 ## Limitations
 
@@ -144,6 +156,9 @@ data stays unchanged.
 - **"… is running right now. Quit the game …"**: the converter won't replace the app while the game is
   running, because the game keeps reading from the `.pck` and would crash. Quit the game and run the
   converter again.
+- **The app still shows the Godot icon**: Finder and the Dock cache app icons. The converter
+  refreshes this cache when it builds the app, but if an old icon still sticks, move the app to
+  another folder and back, or log out and in again.
 - **Graphics glitches or a black screen**: try the compatibility (OpenGL) renderer (Godot 4.x):
   ```bash
   "Buckshot Roulette.app/Contents/MacOS/Buckshot Roulette" --rendering-method gl_compatibility
@@ -178,8 +193,8 @@ python3 -m unittest discover -s tests -v
 ## Legal
 
 This project contains no game data and doesn't download any. It only lets you make a macOS version
-of your own, purchased copy for yourself. Don't distribute the finished `.app`, because it contains
-the game. Buckshot Roulette is made by Mike Klubnika. This project is not affiliated with the developer
+of your own, purchased copy for yourself. Don't distribute the finished `.app` or `.dmg`, because it
+contains the game. Buckshot Roulette is made by Mike Klubnika. This project is not affiliated with the developer
 or publisher.
 
 The Godot engine is MIT licensed. `buckshot2mac` itself is released under the [MIT License](LICENSE).

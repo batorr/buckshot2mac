@@ -12,6 +12,8 @@ How it works:
      large .tpz package, using HTTP Range requests), or uses a local template.
   4. Assembles the .app bundle (universal: Apple Silicon + Intel), carries over the
      Windows icon (macOS-styled for Buckshot Roulette), and signs it ad hoc.
+  5. Optionally (--dmg) wraps it in a classic installer disk image: a window where
+     the game is dragged into the Applications folder.
 
 Game assets are not modified, only repackaged: the game runs on the official
 macOS Godot engine. Only use it with your own, purchased copy.
@@ -1381,6 +1383,413 @@ def sanitize_name(name: str) -> str:
     return re.sub(r"\s+", " ", s) or "Game"
 
 
+LSREGISTER = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework"
+              "/Support/lsregister")
+
+
+def refresh_app_icon(app: Path) -> None:
+    """Make Finder and the Dock show the new icon after a rebuild.
+
+    The bundle folder is copied from the Godot template together with its old date, and macOS caches
+    app icons by path and date: a rebuilt app at the same place would keep the cached (Godot) icon.
+    """
+    os.utime(app)
+    if os.path.exists(LSREGISTER):
+        subprocess.run([LSREGISTER, "-f", str(app)], capture_output=True)
+
+
+# --------------------------------------------------------------------------- installer disk image (.dmg)
+
+DMG_MARKER_XATTR = f"local.{TOOL}.generated"
+DMG_SIZE = (660, 400)             # content area of the installer window, in points
+DMG_WINDOW_ORIGIN = (200, 280)    # from the bottom left of the screen
+DMG_TITLEBAR = 32                 # Finder's window bounds include the title bar
+DMG_BLEED = 16                    # extra background at the bottom, for shorter title bars
+DMG_ICON_SIZE = 128
+DMG_ICON_Y = 180                  # icon centres, measured from the top of the window
+DMG_APP_X, DMG_APPS_X = 165, 495
+DMG_CAPTION_Y = 335
+HFS_EPOCH_OFFSET = 2082844800     # seconds from 1904-01-01 (HFS dates) to 1970-01-01 (Unix)
+
+
+def _ds_record(name: str, code: bytes, kind: bytes, value) -> bytes:
+    n = name.encode("utf-16-be")
+    out = struct.pack(">I", len(n) // 2) + n + code + kind
+    if kind == b"blob":
+        return out + struct.pack(">I", len(value)) + value
+    if kind == b"long":
+        return out + struct.pack(">I", value)
+    if kind == b"type":
+        return out + value
+    if kind == b"bool":
+        return out + (b"\1" if value else b"\0")
+    raise ValueError(f"unsupported .DS_Store value type: {kind!r}")
+
+
+def build_ds_store(records: List[Tuple[str, bytes, bytes, object]]) -> bytes:
+    """A Finder .DS_Store file holding the given (file name, code, type, value) records.
+
+    The format is a B-tree stored in a buddy-allocated file. A handful of records fit in a single
+    leaf node, so the file always has three blocks: the allocator's root block, the B-tree header
+    ("DSDB") and the leaf.
+    """
+    page = 4096
+    recs = sorted(records, key=lambda r: (r[0].lower(), r[1]))
+    leaf = struct.pack(">II", 0, len(recs)) + b"".join(_ds_record(*r) for r in recs)
+    if len(leaf) > page:
+        raise ValueError(".DS_Store records do not fit in one B-tree node")
+
+    # Buddy allocator over a 2 GiB address space. The 32-byte file header sits at address 0;
+    # every other power-of-two block starts out free. A block's address is offset | log2(size).
+    free: List[List[int]] = [[] for _ in range(32)]
+    for w in range(5, 31):
+        free[w].append(1 << w)
+
+    def alloc(size: int) -> int:
+        width = max(5, (size - 1).bit_length())
+        w = width
+        while not free[w]:
+            w += 1
+        while w > width:
+            off = free[w].pop(0)
+            w -= 1
+            free[w] = sorted(free[w] + [off, off + (1 << w)])
+        return free[width].pop(0) | width
+
+    def root_block(offsets: List[int]) -> bytes:
+        b = struct.pack(">II", len(offsets), 0) + struct.pack(f">{len(offsets)}I", *offsets)
+        b += b"\0" * (4 * (-len(offsets) % 256))
+        b += struct.pack(">IB4sI", 1, 4, b"DSDB", 1)  # table of contents: DSDB is block 1
+        for fl in free:
+            b += struct.pack(f">I{len(fl)}I", len(fl), *fl)
+        return b
+
+    header_addr = alloc(20)
+    leaf_addr = alloc(page)
+    root_addr = alloc(len(root_block([0, 0, 0])))
+    offsets = [root_addr, header_addr, leaf_addr]  # block numbers 0, 1, 2
+    root = root_block(offsets)
+    if len(root) > 1 << (root_addr & 31):
+        raise ValueError(".DS_Store root block overflow")
+
+    def span(addr: int) -> Tuple[int, int]:
+        return addr & ~31, 1 << (addr & 31)
+
+    buf = bytearray(4 + max(sum(span(a)) for a in offsets))
+    roff, rsize = span(root_addr)
+    buf[:36] = struct.pack(">I4sIII16s", 1, b"Bud1", roff, rsize, roff,
+                           bytes.fromhex("0000100c000000870000200b00000000"))
+    for addr, data in [(root_addr, root),
+                       (header_addr, struct.pack(">IIIII", 2, 0, len(recs), 1, page)),
+                       (leaf_addr, leaf)]:
+        off = span(addr)[0] + 4  # allocator addresses don't count the file's first 4 bytes
+        buf[off:off + len(data)] = data
+    return bytes(buf)
+
+
+def alias_record(volume_name: str, volume_created: float, mount_point: str, rel_path: str,
+                 file_id: int, parent_id: int, folder_ids: List[int], created: float) -> bytes:
+    """A classic (version 2) Alias Manager record pointing at a file on a volume.
+
+    Finder stores a folder's background picture this way. Dates are Unix timestamps; the ids are
+    the HFS+ catalog node ids (inode numbers) of the file, its folder and the folders on its path.
+    """
+    parts = rel_path.strip("/").split("/")
+    fname = parts[-1]
+    folder = parts[-2] if len(parts) > 1 else volume_name
+    vdate = volume_created + HFS_EPOCH_OFFSET
+    cdate = created + HFS_EPOCH_OFFSET
+
+    def carbon(s: str) -> bytes:
+        return s.replace(":", "/").encode("utf-8")
+
+    def tag(t: int, data: bytes) -> bytes:
+        return struct.pack(">hH", t, len(data)) + data + (b"\0" if len(data) & 1 else b"")
+
+    def utf16(t: int, s: str) -> bytes:
+        u = s.replace(":", "/").encode("utf-16-be")
+        return struct.pack(">hHH", t, len(u) + 2, len(u) // 2) + u
+
+    body = struct.pack(">h28pI2shI64pII4s4shhI2s10s",
+                       0,                               # kind: file
+                       carbon(volume_name), int(vdate), b"H+", 0,  # volume, fixed disk
+                       parent_id, carbon(fname), file_id, int(cdate),
+                       b"\0" * 4, b"\0" * 4,            # creator, type
+                       -1, -1, 0, b"\0\0", b"\0" * 10)
+    body += tag(0, carbon(folder))
+    body += struct.pack(">hHQhHQ", 16, 8, int(vdate * 65536), 17, 8, int(cdate * 65536))
+    if folder_ids:
+        body += tag(1, struct.pack(f">{len(folder_ids)}I", *folder_ids))
+    body += tag(2, carbon(volume_name) + b":" + b":".join(carbon(p) for p in parts))
+    body += utf16(14, fname) + utf16(15, volume_name)
+    body += tag(18, ("/" + "/".join(parts)).encode("utf-8"))
+    body += tag(19, mount_point.encode("utf-8"))
+    body += struct.pack(">hH", -1, 0)
+    return struct.pack(">4sHh", b"\0" * 4, 8 + len(body), 2) + body
+
+
+def make_alias(target: Path, mount: Path, volume_name: str) -> bytes:
+    rel = target.relative_to(mount)
+    folder_ids = [os.stat(mount / p).st_ino for p in rel.parents if str(p) != "."]  # innermost first
+    st = os.stat(target)
+    return alias_record(volume_name, os.stat(mount).st_birthtime, str(mount), str(rel),
+                        st.st_ino, os.stat(target.parent).st_ino, folder_ids, st.st_birthtime)
+
+
+def dmg_ds_store(app_name: str, background_alias: Optional[bytes]) -> bytes:
+    """Finder layout of the installer window: no toolbar or sidebar, large icons, the game on the
+    left, the Applications folder on the right, and the background picture with the arrow."""
+    w, h = DMG_SIZE
+    x, y = DMG_WINDOW_ORIGIN
+    bwsp = {
+        "WindowBounds": "{{%d, %d}, {%d, %d}}" % (x, y, w, h + DMG_TITLEBAR),
+        "ShowToolbar": False, "ShowStatusBar": False, "ShowPathbar": False, "ShowTabView": False,
+        "ShowSidebar": False, "ContainerShowSidebar": False, "PreviewPaneVisibility": False,
+        "SidebarWidth": 0,
+    }
+    icvp = {
+        "viewOptionsVersion": 1, "arrangeBy": "none", "iconSize": float(DMG_ICON_SIZE),
+        "textSize": 13.0, "labelOnBottom": True, "showIconPreview": True, "showItemInfo": False,
+        "gridSpacing": 100.0, "gridOffsetX": 0.0, "gridOffsetY": 0.0,
+        "scrollPositionX": 0.0, "scrollPositionY": 0.0,
+        "backgroundType": 0, "backgroundColorRed": 1.0, "backgroundColorGreen": 1.0,
+        "backgroundColorBlue": 1.0,
+    }
+    if background_alias:
+        icvp["backgroundType"] = 2
+        icvp["backgroundImageAlias"] = background_alias
+
+    def bplist(d: dict) -> bytes:
+        return plistlib.dumps(d, fmt=plistlib.FMT_BINARY)
+
+    def iloc(px: int, py: int) -> bytes:
+        return struct.pack(">IIII", px, py, 0xFFFFFFFF, 0xFFFF0000)
+
+    return build_ds_store([
+        (".", b"bwsp", b"blob", bplist(bwsp)),
+        (".", b"icvp", b"blob", bplist(icvp)),
+        (".", b"vSrn", b"long", 1),
+        (".", b"vstl", b"type", b"icnv"),
+        (app_name, b"Iloc", b"blob", iloc(DMG_APP_X, DMG_ICON_Y)),
+        ("Applications", b"Iloc", b"blob", iloc(DMG_APPS_X, DMG_ICON_Y)),
+    ])
+
+
+# Background of the installer window: a soft gradient, an arrow from the game to the Applications
+# folder and a one-line instruction. Finder draws the icon labels in black (light mode) or white
+# (dark mode), so the picture follows the appearance the Mac is using when the image is built.
+DMG_BACKGROUND_JS = r'''
+ObjC.import('AppKit');
+
+function rgba(r, g, b, a) { return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r / 255, g / 255, b / 255, a); }
+
+function run(argv) {
+  var out = argv[0], W = +argv[1], H = +argv[2], s = +argv[3], dark = argv[4] === '1', caption = argv[5];
+  // Finder measures from the top of the window, AppKit from the bottom.
+  var x0 = +argv[6], x1 = +argv[7], y = H - +argv[8], capY = H - +argv[9];
+
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, W * s, H * s, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  var g = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext(g);
+  var t = $.NSAffineTransform.transform; t.scaleBy(s); t.concat;
+
+  var top = dark ? rgba(46, 46, 50, 1) : rgba(252, 252, 253, 1);
+  var bottom = dark ? rgba(26, 26, 29, 1) : rgba(229, 229, 234, 1);
+  $.NSGradient.alloc.initWithStartingColorEndingColor(bottom, top).drawInRectAngle($.NSMakeRect(0, 0, W, H), 90);
+  var glow = $.NSGradient.alloc.initWithStartingColorEndingColor(
+    dark ? rgba(255, 255, 255, 0.05) : rgba(255, 255, 255, 0.7), rgba(255, 255, 255, 0));
+  glow.drawFromCenterRadiusToCenterRadiusOptions($.NSMakePoint(W / 2, y), 0, $.NSMakePoint(W / 2, y), W * 0.45, 0);
+
+  // arrow in a gentle arc, from the game towards the Applications folder
+  var ink = dark ? rgba(255, 255, 255, 0.45) : rgba(0, 0, 0, 0.30);
+  ink.setStroke;
+  var lift = 14, third = (x1 - x0) / 3;
+  var arc = $.NSBezierPath.bezierPath;
+  arc.moveToPoint($.NSMakePoint(x0, y));
+  arc.curveToPointControlPoint1ControlPoint2($.NSMakePoint(x1, y),
+    $.NSMakePoint(x0 + third, y + lift), $.NSMakePoint(x1 - third, y + lift));
+  // the head is part of the same path, so the translucent strokes don't darken where they meet
+  var dir = Math.atan2(-lift, third), L = 17, spread = 0.65;
+  arc.moveToPoint($.NSMakePoint(x1 - L * Math.cos(dir - spread), y - L * Math.sin(dir - spread)));
+  arc.lineToPoint($.NSMakePoint(x1, y));
+  arc.lineToPoint($.NSMakePoint(x1 - L * Math.cos(dir + spread), y - L * Math.sin(dir + spread)));
+  arc.lineWidth = 5; arc.lineCapStyle = 1; arc.lineJoinStyle = 1; arc.stroke;
+
+  var font = $.NSFont.systemFontOfSizeWeight(13, 0.23);
+  var color = dark ? rgba(255, 255, 255, 0.62) : rgba(0, 0, 0, 0.55);
+  var attrs = $.NSDictionary.dictionaryWithObjectsForKeys($([font, color]),
+    $([$.NSFontAttributeName, $.NSForegroundColorAttributeName]));
+  var str = $(caption);
+  var size = str.sizeWithAttributes(attrs);
+  str.drawAtPointWithAttributes($.NSMakePoint((W - size.width) / 2, capY - size.height / 2), attrs);
+
+  $.NSGraphicsContext.restoreGraphicsState;
+  rep.size = $.NSMakeSize(W, H);
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  if (!png.writeToFileAtomically(out, true)) throw new Error('cannot write: ' + out);
+  return 'ok';
+}
+'''
+
+SET_FILE_ICON_JS = r'''
+ObjC.import('AppKit');
+function run(argv) {
+  var img = $.NSImage.alloc.initWithContentsOfFile(argv[0]);
+  if (!img || img.isNil()) throw new Error('cannot read: ' + argv[0]);
+  if (!$.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, argv[1], 0)) throw new Error('setIcon failed');
+  return 'ok';
+}
+'''
+
+
+def _osascript_js(script: str, args: List[str], work: Path, name: str) -> bool:
+    js = work / name
+    js.write_text(script, encoding="utf-8")
+    try:
+        r = subprocess.run(["osascript", "-l", "JavaScript", str(js), *args],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def render_dmg_background(dest: Path, caption: str, work: Path) -> bool:
+    """Draws the window background at 1x and 2x (Retina) and combines them into one TIFF."""
+    dark = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"],
+                          capture_output=True, text=True).stdout.strip() == "Dark"
+    w, h = DMG_SIZE[0], DMG_SIZE[1] + DMG_BLEED
+    pngs = []
+    for scale in (1, 2):
+        png = work / f"dmg_background@{scale}x.png"
+        ok = _osascript_js(DMG_BACKGROUND_JS, [
+            str(png), str(w), str(h), str(scale), "1" if dark else "0", caption,
+            str(DMG_APP_X + 88), str(DMG_APPS_X - 88), str(DMG_ICON_Y), str(DMG_CAPTION_Y)],
+            work, "dmg_background.js")
+        if not ok or not png.exists():
+            return False
+        pngs.append(str(png))
+    r = subprocess.run(["tiffutil", "-cathidpicheck", *pngs, "-out", str(dest)], capture_output=True)
+    return r.returncode == 0 and dest.exists()
+
+
+def _hdiutil(*args: str) -> subprocess.CompletedProcess:
+    r = subprocess.run(["hdiutil", *args], capture_output=True)
+    if r.returncode:
+        msg = (r.stderr or r.stdout).decode("utf-8", "replace").strip()
+        raise PortError(f"hdiutil {args[0]} failed: {msg}")
+    return r
+
+
+def attach_image(image: Path, *options: str) -> Path:
+    r = _hdiutil("attach", "-plist", "-noverify", "-noautoopen", *options, str(image))
+    for e in plistlib.loads(r.stdout).get("system-entities", []):
+        if e.get("mount-point"):
+            return Path(e["mount-point"])
+    raise PortError(f"The disk image was attached, but no volume was mounted: {image}")
+
+
+def detach_image(mount: Path) -> bool:
+    for attempt in range(6):  # Spotlight or Finder may hold the volume for a moment
+        cmd = ["diskutil", "eject", str(mount)] if attempt < 4 else ["hdiutil", "detach", "-force", str(mount)]
+        if subprocess.run(cmd, capture_output=True).returncode == 0:
+            return True
+        time.sleep(1)
+    return False
+
+
+def image_mounts(image: Path) -> List[Path]:
+    """Where the given disk image file is currently mounted."""
+    r = subprocess.run(["hdiutil", "info", "-plist"], capture_output=True)
+    try:
+        images = plistlib.loads(r.stdout).get("images", [])
+    except Exception:
+        return []
+    want = os.path.realpath(image)
+    return [Path(e["mount-point"]) for img in images
+            if os.path.realpath(img.get("image-path", "")) == want
+            for e in img.get("system-entities", []) if e.get("mount-point")]
+
+
+def is_our_dmg(path: Path) -> bool:
+    return subprocess.run(["xattr", "-p", DMG_MARKER_XATTR, str(path)], capture_output=True).returncode == 0
+
+
+def _tree_size(p: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(p):
+        for f in files:
+            total += os.lstat(os.path.join(root, f)).st_size
+    return total
+
+
+def make_dmg(app: Path, dest: Path, volume_name: str, icns: Optional[Path], work: Path) -> None:
+    """Builds the classic drag-to-install disk image: the app, a link to /Applications, a background
+    with an arrow, and the window layout, all on a compressed, read-only HFS+ volume."""
+    rw = work / "installer-rw.dmg"
+    size_mb = int(_tree_size(app) * 1.08 / 2**20) + 40
+    _hdiutil("create", "-size", f"{size_mb}m", "-fs", "HFS+", "-volname", volume_name, "-ov", str(rw))
+    mnt_root = work / "mnt"
+    mnt_root.mkdir(exist_ok=True)
+    mount = attach_image(rw, "-readwrite", "-nobrowse", "-mountrandom", str(mnt_root))
+    try:
+        r = subprocess.run(["ditto", str(app), str(mount / app.name)], capture_output=True, text=True)
+        if r.returncode:
+            raise PortError(f"Copying the app into the disk image failed: {r.stderr.strip()}")
+        os.symlink("/Applications", mount / "Applications")
+        (mount / ".metadata_never_index").touch()  # keep Spotlight from indexing the image
+
+        bg = mount / ".background" / "background.tiff"
+        bg.parent.mkdir()
+        alias = None
+        if render_dmg_background(bg, f"Drag {volume_name} into the Applications folder", work):
+            alias = make_alias(bg, mount, volume_name)
+        else:
+            warn("Could not draw the installer window's background; the window will be plain.")
+        (mount / ".DS_Store").write_bytes(dmg_ds_store(app.name, alias))
+
+        if icns and icns.exists():  # volume icon: the game's icon
+            shutil.copyfile(icns, mount / ".VolumeIcon.icns")
+            subprocess.run(["xattr", "-wx", "com.apple.FinderInfo",
+                            "0000000000000000040000000000000000000000000000000000000000000000",
+                            str(mount)], capture_output=True)
+    finally:
+        detached = detach_image(mount)
+    if not detached:
+        raise PortError(f"Could not eject the temporary disk image at {mount}")
+
+    final = work / "installer.dmg"
+    _hdiutil("convert", str(rw), "-format", "UDZO", "-imagekey", "zlib-level=6", "-ov", "-o", str(final))
+    rw.unlink()
+
+    for m in image_mounts(dest):  # an earlier build of this image is still open
+        if not detach_image(m):
+            raise PortError(f"The previous {dest.name} is still open at {m}. Quit the game if it is running "
+                            "from there, eject the disk image and run the converter again.")
+    if dest.exists():
+        info(f"Replacing previous disk image: {dest}")
+        dest.unlink()
+    shutil.move(str(final), str(dest))
+    subprocess.run(["xattr", "-w", DMG_MARKER_XATTR, "1", str(dest)], capture_output=True)
+    if icns and icns.exists():
+        _osascript_js(SET_FILE_ICON_JS, [str(icns), str(dest)], work, "set_icon.js")
+    info(f"Installer disk image: {dest.name}, {hsize(dest.stat().st_size)}")
+
+
+def open_dmg(dmg: Path) -> None:
+    """Mounts the disk image and shows its installer window, as double-clicking it would."""
+    for m in image_mounts(dmg):
+        detach_image(m)
+    try:
+        mount = attach_image(dmg)
+    except PortError as e:
+        warn(str(e))
+        subprocess.run(["open", str(dmg)])
+        return
+    subprocess.run(["open", str(mount)])
+
+
 # --------------------------------------------------------------------------- display
 
 
@@ -1613,16 +2022,26 @@ def run(args, work: Path) -> int:
     step("Assembling the macOS app")
     out_dir = (args.output_dir.expanduser() if args.output_dir else inp.parent).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_app = out_dir / f"{exe_name}.app"
-    if out_app.exists():
-        if app_is_running(out_app):
-            raise PortError(f"{out_app.name} is running right now. Quit the game and run the converter again "
+    dest = out_dir / f"{exe_name}.{'dmg' if args.dmg else 'app'}"
+
+    def check_dest() -> None:
+        if not dest.exists():
+            return
+        if args.dmg:
+            if not (is_our_dmg(dest) or args.overwrite):
+                raise PortError(f"Already exists: {dest} (to replace it: --overwrite)")
+            return
+        if app_is_running(dest):
+            raise PortError(f"{dest.name} is running right now. Quit the game and run the converter again "
                             "(its data file must not be replaced while it is running).")
-        if is_our_app(out_app) or args.overwrite:
-            info(f"Replacing previous build: {out_app}")
-            shutil.rmtree(out_app)
-        else:
-            raise PortError(f"Already exists: {out_app} (to replace it: --overwrite)")
+        if not (is_our_app(dest) or args.overwrite):
+            raise PortError(f"Already exists: {dest} (to replace it: --overwrite)")
+
+    check_dest()
+    # The app is put together in the temporary folder and only moved into place when it is complete,
+    # so Finder never sees (and caches the icon of) a half-built app.
+    out_app = work / "build" / f"{exe_name}.app"
+    out_app.parent.mkdir()
 
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "game"
     plist_values = {
@@ -1644,51 +2063,66 @@ def run(args, work: Path) -> int:
         "NSHighResolutionCapable": True,
         MARKER_KEY: True,
     }
-    try:
-        binary = build_app(template, out_app, exe_name, plist_values, overrides, args.debug_template, work)
-        res = out_app / "Contents" / "Resources"
-        write_standalone_pck(pck, res / f"{exe_name}.pck", replace)
+    binary = build_app(template, out_app, exe_name, plist_values, overrides, args.debug_template, work)
+    res = out_app / "Contents" / "Resources"
+    write_standalone_pck(pck, res / f"{exe_name}.pck", replace)
 
-        icon = extract_pe_icon(exe) if exe else None
-        png = icon_to_png(icon[0], icon[1], work) if icon else None
-        styled = False
-        if png and name.strip().lower() == "buckshot roulette" and not args.plain_icon:
-            styled_png = png.with_name("icon_mac.png")
-            styled = style_round_icon(png, styled_png, work)
-            if styled:
-                png = styled_png
-            else:
-                warn("macOS icon styling failed; using the original icon.")
-        icns = work / "game.icns"
-        if png and png_to_icns(png, icns):
-            shutil.copyfile(icns, res / "icon.icns")
-            info("Icon taken from the Windows executable" + (", in macOS style." if styled else "."))
+    icon = extract_pe_icon(exe) if exe else None
+    png = icon_to_png(icon[0], icon[1], work) if icon else None
+    styled = False
+    if png and name.strip().lower() == "buckshot roulette" and not args.plain_icon:
+        styled_png = png.with_name("icon_mac.png")
+        styled = style_round_icon(png, styled_png, work)
+        if styled:
+            png = styled_png
         else:
-            info("No game icon found; keeping the default Godot icon.")
+            warn("macOS icon styling failed; using the original icon.")
+    icns: Optional[Path] = work / "game.icns"
+    if png and png_to_icns(png, icns):
+        shutil.copyfile(icns, res / "icon.icns")
+        info("Icon taken from the Windows executable" + (", in macOS style." if styled else "."))
+    else:
+        icns = None
+        info("No game icon found; keeping the default Godot icon.")
 
-        step("Signing (ad hoc) and verifying")
-        signed = adhoc_sign(out_app)
-        r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=60)
-        engine = (r.stdout.strip().splitlines() or ["?"])[-1]
-        if r.returncode != 0:
-            warn(f"Engine test run reported an error (code {r.returncode}): {r.stderr.strip()[:400]}")
-        else:
-            info(f"The engine runs on this Mac: Godot {engine}")
-    except BaseException:
-        if out_app.exists() and not args.keep_temp:
-            shutil.rmtree(out_app, ignore_errors=True)
-        raise
+    step("Signing (ad hoc) and verifying")
+    signed = adhoc_sign(out_app)
+    r = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=60)
+    engine = (r.stdout.strip().splitlines() or ["?"])[-1]
+    if r.returncode != 0:
+        warn(f"Engine test run reported an error (code {r.returncode}): {r.stderr.strip()[:400]}")
+    else:
+        info(f"The engine runs on this Mac: Godot {engine}")
+    os.utime(out_app)  # the bundle folder still has the template's date (see refresh_app_icon)
+
+    if args.dmg:
+        step("Creating the installer disk image")
+        check_dest()
+        make_dmg(out_app, dest, exe_name, icns, work)
+    else:
+        check_dest()  # the game may have been started while the app was being built
+        if dest.exists():
+            info(f"Replacing previous build: {dest}")
+            shutil.rmtree(dest)
+        shutil.move(str(out_app), str(dest))
+        refresh_app_icon(dest)
 
     user_dir = (str(settings.get("application/config/custom_user_dir_name") or name)
                 if settings.get("application/config/use_custom_user_dir") else f"Godot/app_userdata/{name}")
     print(file=sys.stderr)
-    print(_c("1;32", "Done! ") + str(out_app), file=sys.stderr)
-    info(f"Launch: double-click it, or:  open \"{out_app}\"")
+    print(_c("1;32", "Done! ") + str(dest), file=sys.stderr)
+    if args.dmg:
+        info("Open it and drag the game into the Applications folder, then start it from there.")
+    else:
+        info(f"Launch: double-click it, or:  open \"{dest}\"")
     info(f"Save files: ~/Library/Application Support/{user_dir}/")
     if not signed:
         warn("Signing failed; if macOS refuses to open the app, see the README.")
     if args.open:
-        subprocess.run(["open", str(out_app)])
+        if args.dmg:
+            open_dmg(dest)
+        else:
+            subprocess.run(["open", str(dest)])
     return 0
 
 
@@ -1699,7 +2133,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "(e.g. Buckshot Roulette from itch.io).")
     ap.add_argument("input", type=Path, nargs="?",
                     help="the downloaded zip / .exe / .x86_64 / .pck / installer, or the extracted game folder")
-    ap.add_argument("-o", "--output-dir", type=Path, help="where to put the .app (default: next to the input)")
+    ap.add_argument("-o", "--output-dir", type=Path,
+                    help="where to put the .app or .dmg (default: next to the input)")
     ap.add_argument("--name", help="app name (default: the game's own name)")
     ap.add_argument("--templates", type=Path,
                     help="local Godot export templates: .tpz, macos.zip or template folder (otherwise downloaded)")
@@ -1718,7 +2153,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="use the debug engine (more error output in the console)")
     ap.add_argument("--overwrite", action="store_true", help="overwrite an existing .app with the same name")
     ap.add_argument("--force", action="store_true", help="continue despite warnings")
-    ap.add_argument("--open", action="store_true", help="launch the app when done")
+    ap.add_argument("--dmg", action="store_true",
+                    help="make an installer disk image (.dmg) instead of a bare .app: it opens as the "
+                         "classic window where you drag the game into the Applications folder")
+    ap.add_argument("--open", action="store_true",
+                    help="launch the app when done (with --dmg: open the installer window)")
     ap.add_argument("--keep-temp", action="store_true", help="keep temporary files (for debugging)")
     ap.add_argument("--clear-cache", action="store_true", help="delete downloaded templates from the cache")
     args = ap.parse_args(argv)
